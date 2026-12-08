@@ -1,0 +1,203 @@
+# Build and test Apache Axis 1.4 the way the 1.4 release was built:
+# Ant 1.6.5 + Sun's JDK 1.4.2 javac, -source/-target 1.3 (xmls/properties.xml),
+# then the project's own `ant junit` suite (build.xml -> buildTest.xml).
+#
+# Axis 1.4 has no GitHub Actions CI upstream; this workflow was authored for
+# the ali-security fork.
+#
+# Toolchain notes:
+# - A JDK 1.4 JVM no longer starts on current Linux kernels, so Ant runs on
+#   Zulu JDK 6 (the oldest JVM Azul still serves) while the compiler is the
+#   Blackdown 1.4.2 javac (lib/tools.jar, pure Java, put first on Ant's
+#   classpath with `-lib`) compiling against the 1.4.2 rt.jar as bootclasspath.
+#   JDK 6's own javac cannot be used: Java 6 made ResourceBundle.clearCache()
+#   static final (ProjectResourceBundle defines clearCache()), and javac >= 5
+#   names anonymous classes of inner classes differently (tcpmon$Listener$1
+#   instead of tcpmon$1), which changes the jar's member set.
+# - The 1.4.2 rt.jar is also passed as `jsse.jar` (a classpath slot in
+#   xmls/path_refs.xml) so that `sun.codec.present` probes true, as it did on
+#   the release JDK, and JDK13IO is compiled.
+# - The optional jars the release was compiled with (JAF, JavaMail, servlet,
+#   JMS, Castor, BSF, commons-net, Jimi) are fetched from Maven Central into
+#   lib/ci-optional so the matching optional classes are compiled.
+# - The tests run on the JDK 6 VM. JDK 6 ships SAAJ 1.3 in rt.jar, which
+#   shadows Axis's own javax.xml.soap (SAAJ 1.2); Axis's documented remedy is
+#   to put its saaj.jar ahead of the JDK's, done here by prepending it to the
+#   bootclasspath the build files pass to every forked JVM.
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated test classes to run instead of the full `ant junit` suite (simple or fully-qualified names)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TC: ${{ github.workspace }}/../toolchain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../toolchain/dl
+          key: axis-1.4-toolchain-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install toolchain (Zulu JDK 6, Ant 1.6.5, Blackdown j2sdk 1.4.2) and jars
+        run: |
+          set -euo pipefail
+          mkdir -p "$TC/dl" && cd "$TC/dl"
+          fetch() {  # fetch <url> <sha256>
+            local f; f=$(basename "$1")
+            [ -f "$f" ] || curl -fsSL --retry 5 -o "$f" "$1"
+            echo "$2  $f" | sha256sum -c -
+          }
+          fetch https://cdn.azul.com/zulu/bin/zulu6.22.0.3-jdk6.0.119-linux_x64.tar.gz dd4765b45d9f1fc319a6e5be0bbc79371582daa8fd77872d51072f16deca2625
+          fetch https://archive.apache.org/dist/ant/binaries/apache-ant-1.6.5-bin.tar.gz 5c1a0114742cd2a4bff14c1234e6e30a1f6f3189779df7e535f6950be6b3fea0
+          fetch https://ftp.nl.freebsd.org/pub/languages/java/jdk/JDK-1.4.2/amd64/rc1/j2sdk-1.4.2-rc1-linux-amd64.bin 4eb1013eba7e3917c2ae9da63f1a1484b744e056fadad029f9793e4773c0c96c
+          fetch http://deb.debian.org/debian/pool/main/g/gcc-3.3/libstdc++5_3.3.6-34_amd64.deb 7b471eeb66000eac7cd8d9400410fb3125c05635bc19513567b7190dc099c26b
+          M=https://repo1.maven.org/maven2
+          fetch $M/javax/activation/activation/1.1/activation-1.1.jar 2881c79c9d6ef01c58e62beea13e9d1ac8b8baa16f2fc198ad6e6776defdcdd3
+          fetch $M/javax/mail/mail/1.4/mail-1.4.jar 96868f82264ebd9b7d41f04d78cbe87ab75d68a7bbf8edfb82416aabe9b54b6c
+          fetch $M/javax/servlet/servlet-api/2.3/servlet-api-2.3.jar 8478b902d0815ed066db860fb14cc5d404548d4b6348ab930b46270fcddeba68
+          fetch $M/org/apache/geronimo/specs/geronimo-jms_1.1_spec/1.1/geronimo-jms_1.1_spec-1.1.jar 0fe8cfc0154855316054162a9b355f66a43d7e65fc71886e6d12c37d3aa5a5fc
+          fetch $M/castor/castor/0.9.5.3/castor-0.9.5.3.jar f4bb4f0e189cb492c5ee1f949729aab002d306f37ff35465feb8dd54e2633c2d
+          fetch $M/bsf/bsf/2.3.0/bsf-2.3.0.jar df59c152a2a217fc8904a496b7366d7a1f0cefbb525823ab86eb7ef3448c7045
+          fetch $M/commons-net/commons-net/1.4.1/commons-net-1.4.1.jar 05a3611dedf90d0ab3e8ed83dec4ee49200148c09425437eb9348562fde7d83c
+          fetch $M/com/hynnet/jimi-pro/1.0.0/jimi-pro-1.0.0.jar 2daa19a17081ca52c01901d695ebd91c20d04040b46cf9699538d3bb8ef9ec26
+          fetch $M/junit/junit/3.8.1/junit-3.8.1.jar b58e459509e190bed737f3592bc1950485322846cf10e78ded1d065153012d70
+
+          cd "$TC"
+          tar xzf dl/zulu6.22.0.3-jdk6.0.119-linux_x64.tar.gz
+          tar xzf dl/apache-ant-1.6.5-bin.tar.gz
+          dpkg-deb -x dl/libstdc++5_3.3.6-34_amd64.deb stdcpp5
+          # The Blackdown installer is a makeself archive whose jars are packed;
+          # extract it and run its own `unpack` tool (needs libstdc++.so.5).
+          tail -n +482 dl/j2sdk-1.4.2-rc1-linux-amd64.bin | bzip2 -dc | tar xf -
+          cd j2sdk1.4.2
+          for j in lib/tools.jar jre/lib/rt.jar jre/lib/jsse.jar jre/lib/charsets.jar; do
+            LD_LIBRARY_PATH="$TC/stdcpp5/usr/lib/x86_64-linux-gnu" lib/unpack "${j%.jar}.pack" "$j"
+          done
+
+          J142="$TC/j2sdk1.4.2"
+          {
+            echo "JAVA_HOME=$TC/zulu6.22.0.3-jdk6.0.119-linux_x64"
+            echo "ANT_HOME=$TC/apache-ant-1.6.5"
+            echo "J142=$J142"
+            echo "BOOT142=$J142/jre/lib/rt.jar:$J142/jre/lib/sunrsasign.jar:$J142/jre/lib/jsse.jar:$J142/jre/lib/jce.jar:$J142/jre/lib/charsets.jar"
+            echo "JUNIT_JAR=$TC/dl/junit-3.8.1.jar"
+          } >> "$GITHUB_ENV"
+          echo "$TC/zulu6.22.0.3-jdk6.0.119-linux_x64/bin" >> "$GITHUB_PATH"
+          echo "$TC/apache-ant-1.6.5/bin" >> "$GITHUB_PATH"
+
+          mkdir -p "$GITHUB_WORKSPACE/lib/ci-optional"
+          for j in activation-1.1 mail-1.4 servlet-api-2.3 geronimo-jms_1.1_spec-1.1 castor-0.9.5.3 bsf-2.3.0 commons-net-1.4.1 jimi-pro-1.0.0; do
+            cp "$TC/dl/$j.jar" "$GITHUB_WORKSPACE/lib/ci-optional/"
+          done
+
+      - name: Pin the build timestamps to the 1.4 release build
+        run: |
+          # compile stamps these into the manifest and i18n/resource*.properties;
+          # pin them to the values recorded in the released axis-1.4.jar.
+          cat > "$RUNNER_TEMP/release-stamp.properties" <<'EOF'
+          TSTAMP=1855
+          TODAY=April 22 2006
+          build.time=Apr 22, 2006 (06:55:48 PDT)
+          EOF
+          sed -i 's/^ *//' "$RUNNER_TEMP/release-stamp.properties"
+          cat "$RUNNER_TEMP/release-stamp.properties"
+
+      - name: Build axis.jar (ant compile)
+        run: |
+          set -euo pipefail
+          java -version
+          ant -version
+          # Pass 1: full `ant compile`, which also builds the tools/ Ant tasks
+          # (build/lib/axis-ant.jar). The tools/ sub-build passes no
+          # bootclasspath, so it has to use the JVM's own javac.
+          ant -propertyfile "$RUNNER_TEMP/release-stamp.properties" \
+              -Dsun.boot.class.path="$BOOT142" compile
+          # Pass 2: recompile Axis itself with the 1.4.2 javac. axis-ant.jar is
+          # now present, so the tools/ sub-build is skipped.
+          rm -rf build/classes build/dependencycache build/lib/axis.jar build/lib/jaxrpc.jar build/lib/saaj.jar
+          ant -lib "$J142/lib/tools.jar" -propertyfile "$RUNNER_TEMP/release-stamp.properties" \
+              -Dsun.boot.class.path="$BOOT142" -Djsse.jar="$J142/jre/lib/rt.jar" compile
+          mkdir -p dist-out
+          cp build/lib/axis.jar dist-out/axis-1.4.jar
+          cp build/lib/saaj.jar "$RUNNER_TEMP/axis-saaj.jar"
+          unzip -p dist-out/axis-1.4.jar META-INF/MANIFEST.MF
+          unzip -l dist-out/axis-1.4.jar | tail -1
+
+      - name: Upload axis-1.4.jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: axis-1.4
+          path: dist-out/axis-1.4.jar
+          if-no-files-found: error
+
+      - name: Test (ant junit)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          BOOT6=$(ant -diagnostics 2>/dev/null | sed -n 's/^sun.boot.class.path : //p')
+          test -n "$BOOT6"
+          TESTBOOT="$RUNNER_TEMP/axis-saaj.jar:$BOOT6"
+          if [ -z "$TEST_FILTER" ]; then
+            # The project's own unit suite: every test/**/PackageTests.
+            ant -lib "$JUNIT_JAR" -Djunit.jar="$JUNIT_JAR" -Dsun.boot.class.path="$TESTBOOT" junit
+          else
+            ant -lib "$JUNIT_JAR" -Djunit.jar="$JUNIT_JAR" -Dsun.boot.class.path="$TESTBOOT" buildJunit
+            CP="build/classes:build/lib/axis-ant.jar:$JUNIT_JAR"
+            for j in lib/*.jar lib/ci-optional/*.jar; do CP="$CP:$j"; done
+            mkdir -p test-reports
+            for t in $TEST_FILTER; do
+              case "$t" in
+                *.*) cls="$t" ;;
+                *) f=$(cd build/classes && find test -name "$t.class" | head -1)
+                   [ -n "$f" ] || { echo "No compiled test class named $t"; exit 1; }
+                   cls=$(echo "${f%.class}" | tr / .) ;;
+              esac
+              echo "Running $cls"
+              java -Xbootclasspath:"$TESTBOOT" -cp "$CP" junit.textui.TestRunner "$cls" 2>&1 | tee "test-reports/filtered-$cls.txt"
+            done
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          xmls=(test-reports/TEST-*.xml)
+          txts=(test-reports/filtered-*.txt)
+          tests=0; fails=0; errs=0
+          echo "==== JUnit results per suite ===="
+          for x in "${xmls[@]}"; do
+            line=$(grep -m1 -o '<testsuite [^>]*>' "$x")
+            n=$(echo "$line" | sed -n 's/.* tests="\([0-9]*\)".*/\1/p')
+            f=$(echo "$line" | sed -n 's/.* failures="\([0-9]*\)".*/\1/p')
+            e=$(echo "$line" | sed -n 's/.* errors="\([0-9]*\)".*/\1/p')
+            s=$(echo "$line" | sed -n 's/.* name="\([^"]*\)".*/\1/p')
+            echo "$s: tests=$n failures=$f errors=$e"
+            tests=$((tests+n)); fails=$((fails+f)); errs=$((errs+e))
+            if [ "$f" != 0 ] || [ "$e" != 0 ]; then
+              # name each failing test and the first lines of its trace
+              grep -A8 -E '<(failure|error) ' "$x" | grep -v '^\s*at junit\.' | head -60
+            fi
+          done
+          for t in "${txts[@]}"; do
+            echo "${t#test-reports/filtered-}: $(grep -E '^OK|^Tests run' "$t" | tail -1)"
+            n=$(sed -n 's/^OK (\([0-9]*\) tests*)/\1/p' "$t"); tests=$((tests+${n:-0}))
+            if ! grep -q '^OK' "$t"; then fails=$((fails+1)); fi
+          done
+          echo "==== TOTAL: tests run=$tests, failures=$fails, errors=$errs, passed=$((tests-fails-errs)), skipped=0 ===="
+          echo "Skipped tests: none at runtime (JUnit 3.8.1 has no skip mechanism). Not run, via junit-exclude-tests.txt:"
+          echo "  test.servicedesc.TestServiceDesc.testFaultSynch (1 test) - assumes Class.getMethods() returns declaration order, which held on JDK 1.4 but not on the JDK 6 VM these tests run on"
+          echo "  test/wsdl/** entries - upstream's own exclusions; those packages are functional tests the 'junit' target does not compile"
+          [ "$tests" -gt 0 ] && [ "$fails" -eq 0 ] && [ "$errs" -eq 0 ]

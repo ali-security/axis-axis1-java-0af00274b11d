@@ -5,3 +5,7 @@
 #**/test/wsdl/query/QueryTestServiceTestCase.*
 **/test/wsdl/query/FileGenWrappedTestCase.*
 **/test/wsdl/uddiv2/InquiryServiceTestCase.*
+# test.servicedesc (single test TestServiceDesc.testFaultSynch) assumes
+# Class.getMethods() returns methods in declaration order; JDK 1.4 did, the
+# JDK 6 VM the tests run on does not (the JVM spec leaves it unspecified).
+**/test/servicedesc/*.*

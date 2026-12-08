@@ -32,8 +32,25 @@ public class TestXMLUtils extends AxisTestBase
         super(name);
     }
 
+    // Run the tests in declaration order (the order JDK 1.4 reflection
+    // returned). testSAXXXE1/2 must run before testSAXXXE3/testNSStack, which
+    // return a SAXParser to XMLUtils' pool; newer JVMs return methods in an
+    // unspecified order, which made the suite order-dependent.
+    private static final String[] TESTS = {
+        "testNewDocumentNoArgConstructor", "testNewDocumentInputSource",
+        "testNewDocumentInputStream", "testNewDocumentURI",
+        "testDocumentToString", "testElementToWriter", "testDocumentToStream",
+        "testElementToString", "testGetInnerXMLString", "testGetPrefix",
+        "testGetNamespace", "testDOM2Writer", "testDOMXXE", "testSAXXXE1",
+        "testSAXXXE2", "testSAXXXE3", "testNSStack"
+    };
+
     public static Test suite() {
-        return new TestSuite(TestXMLUtils.class);
+        TestSuite suite = new TestSuite(TestXMLUtils.class.getName());
+        for (int i = 0; i < TESTS.length; i++) {
+            suite.addTest(new TestXMLUtils(TESTS[i]));
+        }
+        return suite;
     }
 
     public void setup() {
